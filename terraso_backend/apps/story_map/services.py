@@ -24,7 +24,7 @@ class StoryMapMediaStorage(TerrasoFileStorage):
 
 
 class StoryMapMediaUploadService(UploadService):
-    storage = StoryMapMediaStorage()
+    storage = StoryMapMediaStorage(custom_domain=settings.STORY_MAP_MEDIA_CUSTOM_DOMAIN)
     base_url = settings.STORY_MAP_MEDIA_BASE_URL
 
     def get_path_on_storage(self, user_id, file_name):

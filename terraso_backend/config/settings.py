@@ -450,6 +450,13 @@ AWS_S3_ENDPOINT_URL = config("AWS_S3_ENDPOINT_URL", default=None)
 if config("AWS_S3_ADDRESSING_STYLE", default="") != "":
     AWS_S3_ADDRESSING_STYLE = config("AWS_S3_ADDRESSING_STYLE")
 
+# For a local or self-hosted deployment whose bucket is public-read and reached by the browser at
+# another address than by the backend: with a custom domain, links to story map media and to map
+# layer files are unsigned ones against it. Unset in production, where links stay signed.
+AWS_S3_URL_PROTOCOL = config("AWS_S3_URL_PROTOCOL", default="") or "https:"
+STORY_MAP_MEDIA_CUSTOM_DOMAIN = config("STORY_MAP_MEDIA_CUSTOM_DOMAIN", default="") or None
+DATA_ENTRY_FILE_CUSTOM_DOMAIN = config("DATA_ENTRY_FILE_CUSTOM_DOMAIN", default="") or None
+
 if DEBUG:
     EMAIL_BACKEND = "naomi.mail.backends.naomi.NaomiBackend"
     EMAIL_FILE_PATH = "/app/email_preview"

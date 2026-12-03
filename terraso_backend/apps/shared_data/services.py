@@ -44,7 +44,7 @@ class GeoJsonFileStorage(GzipStorageMixin, ExactKeyWriteStorageMixin, TerrasoFil
 
 
 class GeoJsonUploadService(UploadService):
-    storage = GeoJsonFileStorage()
+    storage = GeoJsonFileStorage(custom_domain=settings.DATA_ENTRY_FILE_CUSTOM_DOMAIN)
     base_url = settings.DATA_ENTRY_FILE_BASE_URL
 
     def get_path_on_storage(self, viz_id, file_name):
