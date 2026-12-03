@@ -1,8 +1,10 @@
 import copy
+from unittest import mock
 
 import pytest
 
 from apps.soil_id.graphql.soil_data.queries import DepthDependentSoilDataNode, SoilDataNode
+from apps.soil_id.graphql.soil_id import resolvers
 from apps.soil_id.graphql.soil_id.resolvers import (
     parse_rock_fragment_volume,
     parse_surface_cracks,
@@ -12,6 +14,7 @@ from apps.soil_id.graphql.soil_id.resolvers import (
     resolve_land_capability_class,
     resolve_rock_fragment_volume,
     resolve_soil_data,
+    resolve_soil_id_explanation,
     resolve_soil_info,
     resolve_soil_match,
     resolve_soil_match_info,
@@ -380,6 +383,18 @@ def test_resolve_soil_match_info():
     assert result.rank == 0
 
 
+def test_resolve_soil_match_info_missing():
+    assert resolve_soil_match_info(None, "1") is None
+    assert resolve_soil_match_info(0.5, None) is None
+
+
+@pytest.mark.parametrize("rank", ["Not ranked", "Not Displayed", ""])
+def test_resolve_soil_match_info_non_numeric_rank(rank):
+    # The algorithm can score a component but leave it without a numeric rank,
+    # emitting sentinel strings. These must resolve to None, not crash on int().
+    assert resolve_soil_match_info(0.5, rank) is None
+
+
 def test_resolve_soil_match():
     result = resolve_soil_match(
         SoilIdCache.DataRegion.US,
@@ -404,6 +419,20 @@ def test_resolve_soil_match():
     assert result.distance_to_nearest_map_unit_m == 90.0
     assert result.data_match is None
     assert result.combined_match is None
+
+
+def test_resolve_soil_match_not_ranked_data_group():
+    # Regression for TERRASO-BACKEND-2FF: a displayed component can carry a valid
+    # score_data while its rank_data_group is the sentinel "Not ranked". The rank
+    # sentinel must not crash resolution; the data match just resolves to None.
+    ranked_match = generate_sample_rank_json(location_only=False)[0]
+    ranked_match["rank_data_group"] = "Not ranked"
+
+    result = resolve_soil_match(SoilIdCache.DataRegion.US, sample_soil_list_json, ranked_match)
+
+    assert result.data_match is None
+    # a numeric location rank is still resolved normally
+    assert result.location_match.rank == 0
 
 
 # DEPRECATED
@@ -493,3 +522,64 @@ def test_parse_surface_cracks():
     assert parse_surface_cracks(SoilData.SurfaceCracks.NO_CRACKING) is False
     assert parse_surface_cracks(SoilData.SurfaceCracks.SURFACE_CRACKING_ONLY) is False
     assert parse_surface_cracks(SoilData.SurfaceCracks.DEEP_VERTICAL_CRACKS) is True
+
+
+class _DummyRecorder:
+    """Stand-in for soil_id.explain.Recorder (the pinned soil-id build may not
+    ship it yet); the resolver only constructs and forwards it."""
+
+
+def test_resolve_soil_id_explanation_global():
+    fake_trace = {"version": "1", "region": "GLOBAL", "candidates": []}
+    with (
+        mock.patch.object(resolvers, "_Recorder", _DummyRecorder),
+        mock.patch.object(
+            resolvers,
+            "get_list_soils_output",
+            return_value=(SoilIdCache.DataRegion.GLOBAL, mock.MagicMock()),
+        ),
+        mock.patch.object(resolvers, "soil_id_database_connection", return_value=mock.MagicMock()),
+        mock.patch.object(
+            resolvers.global_soil,
+            "rank_soils_global",
+            return_value={"explanation": fake_trace, "other": "ignored"},
+        ) as rank,
+    ):
+        result = resolve_soil_id_explanation(None, None, latitude=0.14, longitude=35.9, data=None)
+
+    assert result == fake_trace
+    # the explain Recorder was forwarded to the algorithm
+    assert isinstance(rank.call_args.kwargs["explain"], _DummyRecorder)
+
+
+def test_resolve_soil_id_explanation_us_forwards_recorder():
+    fake_trace = {"version": "1", "region": "US"}
+    with (
+        mock.patch.object(resolvers, "_Recorder", _DummyRecorder),
+        mock.patch.object(
+            resolvers,
+            "get_list_soils_output",
+            return_value=(SoilIdCache.DataRegion.US, mock.MagicMock()),
+        ),
+        mock.patch.object(
+            resolvers.us_soil, "rank_soils", return_value={"explanation": fake_trace}
+        ) as rank,
+    ):
+        result = resolve_soil_id_explanation(None, None, latitude=33.8, longitude=-101.9)
+
+    assert result == fake_trace
+    assert isinstance(rank.call_args.kwargs["explain"], _DummyRecorder)
+
+
+def test_resolve_soil_id_explanation_none_without_explain_support():
+    # A pinned soil-id build that predates the explain layer -> field is null.
+    with mock.patch.object(resolvers, "_Recorder", None):
+        assert resolve_soil_id_explanation(None, None, latitude=0.0, longitude=0.0) is None
+
+
+def test_resolve_soil_id_explanation_none_on_unavailable_location():
+    with (
+        mock.patch.object(resolvers, "_Recorder", _DummyRecorder),
+        mock.patch.object(resolvers, "get_list_soils_output", return_value="Data_unavailable"),
+    ):
+        assert resolve_soil_id_explanation(None, None, latitude=0.0, longitude=0.0) is None

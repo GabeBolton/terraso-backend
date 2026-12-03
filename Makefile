@@ -21,12 +21,17 @@ endif
 ifeq ($(USE_LOCAL_SOILID),true)
 	DC_EXTRA_FILES += -f docker-compose.local-soilid.yml
 endif
+# Local S3: include a MinIO container only when the developer has opted in by
+# setting AWS_S3_ENDPOINT_URL in their .env (the same var the app uses to target
+# it, so container and app switch together). Unset -> no container, app uses the
+# real AWS dev buckets (current behavior). Explicit LOCAL_S3_ENABLED=false forces
+# it off even if the endpoint is set (e.g. pointing at a *remote* S3 endpoint).
+LOCAL_S3_ENABLED ?= $(if $(AWS_S3_ENDPOINT_URL),true,false)
+ifeq ($(LOCAL_S3_ENABLED),true)
+	DC_EXTRA_FILES += -f docker-compose.s3.yml
+endif
 DC_FILE_ARG = --env-file $(ENV_FILE) -f docker-compose.$(DC_ENV).yml $(DC_EXTRA_FILES)
 DC_RUN_CMD ?= docker compose $(DC_FILE_ARG) run --quiet-pull --rm web
-
-ifeq ($(DC_ENV),ci)
-	UV_FLAGS = "--system"
-endif
 
 SCHEMA_BUILD_CMD = $(DC_RUN_CMD) python terraso_backend/manage.py graphql_schema --schema apps.graphql.schema.schema.schema --out=-.graphql
 SCHEMA_BUILD_FILE = terraso_backend/apps/graphql/schema/schema.graphql
@@ -61,9 +66,9 @@ clean:
 createsuperuser: check_rebuild
 	$(DC_RUN_CMD) python terraso_backend/manage.py createsuperuser
 
-format: ${VIRTUAL_ENV}/scripts/ruff
-	ruff check terraso_backend --fix
-	ruff format terraso_backend
+format:
+	uv run --only-group lint ruff check terraso_backend --fix
+	uv run --only-group lint ruff format terraso_backend
 
 # DESTRUCTIVE - Only do this to your dev database
 # ARGS=--deletion_gap=0   to hard-delete all soft-deleted rows
@@ -71,10 +76,15 @@ harddelete: check_rebuild
 	$(DC_RUN_CMD) python terraso_backend/manage.py harddelete $(ARGS)
 
 install:
-	uv pip install -r requirements.txt $(UV_FLAGS)
+	uv sync --frozen --no-default-groups
 
 install-dev:
-	uv pip install -r requirements-dev.txt $(UV_FLAGS)
+	uv sync --frozen --group dev
+
+# Dev tools ONLY (no project deps) — used by CI host for the soil-data step;
+# deliberately avoids building fiona/gdal on the runner.
+install-dev-tools:
+	uv sync --frozen --only-group dev
 
 lint: check_api_schema check_migrations
 ifeq ($(DC_ENV),ci)
@@ -87,16 +97,10 @@ else
 endif
 
 lock:
-	CUSTOM_COMPILE_COMMAND="make lock" uv pip compile --upgrade --generate-hashes --emit-build-options requirements/base.in requirements/deploy.in -o requirements.txt
+	uv lock --upgrade
 
 lock-package:
-	CUSTOM_COMPILE_COMMAND="make lock" uv pip compile --upgrade-package $(PACKAGE) --generate-hashes --emit-build-options requirements/base.in requirements/deploy.in -o requirements.txt
-
-lock-dev:
-	CUSTOM_COMPILE_COMMAND="make lock-dev" uv pip compile --upgrade --generate-hashes --emit-build-options requirements/dev.in -o requirements-dev.txt
-
-lock-package-dev:
-	CUSTOM_COMPILE_COMMAND="make lock-dev" uv pip compile --upgrade-package $(PACKAGE) --generate-hashes --emit-build-options requirements/dev.in  -o requirements-dev.txt
+	uv lock --upgrade-package $(PACKAGE)
 
 migrate: check_rebuild
 	$(DC_RUN_CMD) python terraso_backend/manage.py migrate --no-input $(APP_MIGRATION_NAME)
@@ -129,6 +133,15 @@ generate-test-token:
 # Lists the rows blocking a User's soft-delete (support diagnostic).
 show-deletion-blockers:
 	$(DC_RUN_CMD) python terraso_backend/manage.py show_deletion_blockers $(user)
+
+# Usage: make project-site-areas [exclude=/abs/path/excluded_managers.csv] [ARGS="--output areas.csv --show-members"]
+# For nonprofit reporting metrics
+# CSV of the area (ha) each project's sites cover, plus the sum of project areas and the unique area covered. Use --output for a clean CSV, since make echoes the command into stdout. --show-members adds each project's approved members as "email (ROLE)"; the output then contains personal data.
+# exclude= leaves out projects with an approved manager listed in that CSV's "email" column. Keep the file outside this public repo; it's mounted read-only into the container, which can't otherwise see it.
+project-site-areas:
+	$(if $(exclude),$(if $(wildcard $(exclude)),,$(error $(exclude) not found)))
+	docker compose $(DC_FILE_ARG) run --quiet-pull --rm $(if $(exclude),-v "$(abspath $(exclude)):/tmp/excluded_managers.csv:ro") web \
+		python terraso_backend/manage.py project_site_areas $(if $(exclude),--exclude-managers-file /tmp/excluded_managers.csv) $(ARGS)
 
 setup-git-hooks:
 	@pre-commit install
@@ -195,25 +208,23 @@ bash:
 # They're stored in Google Drive here: https://drive.google.com/drive/folders/1s1jNPyYCHy7FfWAhqmOBDliklzvfnKO_
 # We'd like to remove the need for this step, which is tracked upstream here: https://github.com/techmatters/soil-id-algorithm/issues/51
 # List of files:
-#   1tN23iVe6X1fcomcfveVp4w3Pwd0HJuTe: LandPKS_munsell_rgb_lab.csv
-#   1WUa9e3vTWPi6G8h4OI3CBUZP5y7tf1Li: gsmsoilmu_a_us.shx
-#   1l9MxC0xENGmI_NmGlBY74EtlD6SZid_a: gsmsoilmu_a_us.shp
-#   1asGnnqe0zI2v8xuOszlsNmZkOSl7cJ2n: gsmsoilmu_a_us.sbx
-#   185Qjb9pJJn4AzOissiTz283tINrDqgI0: gsmsoilmu_a_us.sbn
-#   1P3xl1YRlfcMjfO_4PM39tkrrlL3hoLzv: gsmsoilmu_a_us.prj
-#   1K0GkqxhZiVUND6yfFmaI7tYanLktekyp: gsmsoilmu_a_us.dbf
-#   1z7foFFHv_mTsuxMYnfOQRvXT5LKYlYFN: SoilID_US_Areas.shz
+#   1HpJK681LAbCkJE_Wqyb1ayP4Gb46zULD: LandPKS_munsell_rgb_lab.csv
+#   1HWg2-PEvdeltf72XMeM_pc9TJWGJvyAV: gsmsoilmu_a_us.shx
+#   1MoR5E3InvVNcMERvyMBK47iN3Imgx3TJ: gsmsoilmu_a_us.shp
+#   1qBC624vGRIV5yht1itAPpifI9bU4ix_q: gsmsoilmu_a_us.sbx
+#   1krQl5g5-UjmAuiBtv6aE1k49GHbvt8hQ: gsmsoilmu_a_us.sbn
+#   1Vm0_0uw_QSszj6OEinmF5QyGNAJZp2zt: gsmsoilmu_a_us.prj
+#   1v4I9edYf0ybls-vnfvmmLSPdDipmNSBS: gsmsoilmu_a_us.dbf
+#   1PYk-aWaWFyABzP0-stgTaFI0Vp8rV5IM: SoilID_US_Areas.shz
 download-soil-data:
 	mkdir -p Data
 	cd Data; \
-	gdown 1tN23iVe6X1fcomcfveVp4w3Pwd0HJuTe; \
-	gdown 1WUa9e3vTWPi6G8h4OI3CBUZP5y7tf1Li; \
-	gdown 1l9MxC0xENGmI_NmGlBY74EtlD6SZid_a; \
-	gdown 1asGnnqe0zI2v8xuOszlsNmZkOSl7cJ2n; \
-	gdown 185Qjb9pJJn4AzOissiTz283tINrDqgI0; \
-	gdown 1P3xl1YRlfcMjfO_4PM39tkrrlL3hoLzv; \
-	gdown 1K0GkqxhZiVUND6yfFmaI7tYanLktekyp; \
-	gdown 1z7foFFHv_mTsuxMYnfOQRvXT5LKYlYFN \
+	uv run --only-group dev gdown 1HpJK681LAbCkJE_Wqyb1ayP4Gb46zULD; \
+	uv run --only-group dev gdown 1HWg2-PEvdeltf72XMeM_pc9TJWGJvyAV; \
+	uv run --only-group dev gdown 1MoR5E3InvVNcMERvyMBK47iN3Imgx3TJ; \
+	uv run --only-group dev gdown 1qBC624vGRIV5yht1itAPpifI9bU4ix_q; \
+	uv run --only-group dev gdown 1krQl5g5-UjmAuiBtv6aE1k49GHbvt8hQ; \
+	uv run --only-group dev gdown 1Vm0_0uw_QSszj6OEinmF5QyGNAJZp2zt; \
+	uv run --only-group dev gdown 1v4I9edYf0ybls-vnfvmmLSPdDipmNSBS; \
+	uv run --only-group dev gdown 1PYk-aWaWFyABzP0-stgTaFI0Vp8rV5IM \
 
-${VIRTUAL_ENV}/scripts/ruff:
-	uv pip install ruff

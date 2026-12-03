@@ -22,6 +22,7 @@ from django.core.exceptions import ValidationError
 from django.db import models, transaction
 from django.db.models.deletion import ProtectedError, RestrictedError
 from django.utils.translation import gettext_lazy as _
+from safedelete.config import DELETED_VISIBLE
 from safedelete.models import HARD_DELETE, SOFT_DELETE_CASCADE, SafeDeleteManager, SafeDeleteModel
 
 from apps.core import group_collaboration_roles, landscape_collaboration_roles
@@ -99,7 +100,11 @@ class User(SafeDeleteModel, AbstractUser):
 
     username = None
     email = models.EmailField()
-    profile_image = models.URLField(blank=True, default="")
+    # Stores the S3 object KEY (e.g. "<id>/profile-image_2"), not a full URL.
+    # The servable URL is built on read from PROFILE_IMAGES_BASE_URL — see
+    # apps.storage.services.build_profile_image_url — so it follows the
+    # configured S3 target (local silo, CDN, …) instead of being frozen at upload.
+    profile_image = models.CharField(max_length=255, blank=True, default="")
     # Apple's stable per-(Apple ID, developer team) user identifier ("sub" claim
     # of the id_token). Recorded on first successful Apple sign-in so we can
     # look users up by sub on subsequent sign-ins where Apple omits the email
@@ -252,7 +257,11 @@ class User(SafeDeleteModel, AbstractUser):
         to restore the link — only works if the user row has not been hard=deleted."""
         from apps.project_management.models import SiteNote
 
-        SiteNote.all_objects.filter(author=self).update(saved_author=self.pk)
+        # safedelete 1.5+ filters bulk updates on `all_objects` to visible rows
+        # unless visibility is forced; soft-deleted notes need the shadow too.
+        SiteNote.all_objects.filter(author=self).all(force_visibility=DELETED_VISIBLE).update(
+            saved_author=self.pk
+        )
 
     def _soft_delete_solo_manager_projects(self, project_ids):
         """Soft-delete the captured projects.
@@ -337,9 +346,9 @@ class User(SafeDeleteModel, AbstractUser):
         """Mirror of _stash_site_note_authorship."""
         from apps.project_management.models import SiteNote
 
-        SiteNote.all_objects.filter(saved_author=self.pk, author__isnull=True).update(
-            author=self, saved_author=None
-        )
+        SiteNote.all_objects.filter(saved_author=self.pk, author__isnull=True).all(
+            force_visibility=DELETED_VISIBLE
+        ).update(author=self, saved_author=None)
 
     def full_name(self):
         return _(

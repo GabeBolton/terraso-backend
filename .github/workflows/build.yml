@@ -6,9 +6,13 @@ on:
     branches:
       - main
       - staging
+  # Every pull request, regardless of base. Note that stacked pull requests are
+  # evaluated against the base of the *stack*, so a stack opened against main
+  # runs this whole workflow once per layer.
   pull_request:
-    branches:
-      - main
+    # No `branches:` filter — fire on PRs targeting any branch so stacked
+    # PRs (PR-to-PR) get CI too. With a `branches: [main]` filter, only PRs
+    # based on main would build, and stacked PRs would sit silent.
 
 permissions:
   contents: read
@@ -22,7 +26,7 @@ jobs:
     outputs:
       image-tag: ${{ steps.meta.outputs.image-tag }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -60,7 +64,7 @@ jobs:
           tags: ghcr.io/techmatters/terraso-backend-ci-dev:${{ steps.meta.outputs.image-tag }}
           push: true
           cache-from: |
-            type=gha,scope=dev          
+            type=gha,scope=dev
             type=registry,ref=ghcr.io/techmatters/terraso-backend-ci-dev:cache
             type=registry,ref=ghcr.io/techmatters/terraso-backend-ci:cache
           cache-to: |
@@ -74,12 +78,12 @@ jobs:
     needs: build-image
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Set up env
         run: |
           mkdir -p $HOME/secrets/terraso-backend
-          cp .env.sample $HOME/secrets/terraso-backend/.env
+          cp env.sample $HOME/secrets/terraso-backend/.env
 
       - name: Login to GHCR
         uses: docker/login-action@v3
@@ -98,7 +102,7 @@ jobs:
     needs: build-image
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Login to GHCR
         uses: docker/login-action@v3
@@ -110,7 +114,7 @@ jobs:
       - name: Set up env
         run: |
           mkdir -p $HOME/secrets/terraso-backend
-          cp .env.sample $HOME/secrets/terraso-backend/.env
+          cp env.sample $HOME/secrets/terraso-backend/.env
 
       - name: Run tests using built Docker image
         env:
@@ -122,7 +126,7 @@ jobs:
     needs: build-image
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Restore data cache
         uses: actions/cache@v5
@@ -131,24 +135,23 @@ jobs:
           key: ${{ runner.os }}-soil-data-${{ hashFiles('*') }}
           restore-keys: ${{ runner.os }}-soil-data-
 
-      - name: Setup Python
-        if: ${{ hashFiles('Data/*') == '' }}
-        uses: actions/setup-python@v6
-        with:
-          python-version: '3.13.7'
-
       - name: Install uv
         if: ${{ hashFiles('Data/*') == '' }}
         uses: astral-sh/setup-uv@v7
         with:
+          version: 0.13.10
+          python-version: '3.13.17'
+          cache-python: true
           enable-cache: true
-          cache-dependency-glob: 'requirements**.txt'
+          cache-dependency-glob: 'uv.lock'
 
       - name: Install Python dependencies and download data
         if: ${{ hashFiles('Data/*') == '' }}
         run: |
-          make install-dev DC_ENV=ci
+          make install-dev-tools DC_ENV=ci
           make download-soil-data
+          # gdown 6 writes these files 0600; the container runs as another uid.
+          chmod -R a+rX Data
 
       - name: Login to GHCR
         uses: docker/login-action@v3
@@ -160,8 +163,10 @@ jobs:
       - name: set up env
         run: |
           mkdir -p $HOME/secrets/terraso-backend
-          cp .env.sample $HOME/secrets/terraso-backend/.env
-          echo "SOIL_ID_DATABASE_URL=postgresql://postgres:postgres@soil-id-db:5432/soil_id" >> $HOME/secrets/terraso-backend/.env
+          cp env.sample $HOME/secrets/terraso-backend/.env
+          # Optional: enables the live Mapbox elevation smoke test. Absent on
+          # fork PRs (secrets aren't shared), where that test skips itself.
+          echo "MAPBOX_ACCESS_TOKEN=${{ secrets.MAPBOX_ACCESS_TOKEN }}" >> $HOME/secrets/terraso-backend/.env
 
       - name: Run integration tests
         env:

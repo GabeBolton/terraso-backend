@@ -23,9 +23,24 @@ import structlog
 from config.settings import GLOBAL_SOIL_ID_BUFFER_DISTANCE, SOIL_ID_DATABASE_URL
 from django.views.decorators.debug import sensitive_variables
 from soil_id import global_soil, us_soil
+
+# Read from the submodule (not `from soil_id import __version__`) so it works
+# even on an older pinned soil-id that doesn't re-export it from the package.
+# Every supported build ships a version, so a missing __version__ is a packaging
+# error we fail loudly on at import rather than serving a null to clients.
+from soil_id.__version__ import __version__ as SOIL_ID_ALGORITHM_VERSION
 from soil_id.utils import find_region_for_location
 
+try:
+    # Optional: only present in soil-id builds that ship the explain/trace layer.
+    # Imported under a private name so it can be patched in tests and so an older
+    # pinned soil-id doesn't break schema import.
+    from soil_id.explain import Recorder as _Recorder
+except ImportError:  # pragma: no cover - depends on the pinned soil-id build
+    _Recorder = None
+
 from apps.core import analytics
+from apps.soil_id.elevation import mapbox_elevation
 from apps.soil_id.graphql.soil_id.types import (
     DataBasedSoilMatch,
     DataBasedSoilMatches,
@@ -52,6 +67,26 @@ from apps.soil_id.munsell import munsell_string_to_lab, munsell_to_lab
 logger = structlog.get_logger(__name__)
 
 _soil_id_thread_local = threading.local()
+
+
+def resolve_elevation(parent, info, latitude: float, longitude: float):
+    """Point elevation in meters (Mapbox Terrain-RGB), or None if unavailable.
+
+    Same source the soil-ID ranking uses for its server-side fallback, so a
+    client can fetch and store the identical elevation it will be ranked
+    against — instead of a separate provider that would diverge.
+    """
+    return mapbox_elevation(latitude, longitude)
+
+
+def resolve_soil_id_algorithm_version(parent, info):
+    """Semver of the installed soil-id algorithm (MAJOR.MINOR.PATCH).
+
+    Clients cache soil-ID match results and flush them when MAJOR or MINOR
+    changes (a result-affecting release); a PATCH bump does not change rankings
+    and does not trigger a flush.
+    """
+    return SOIL_ID_ALGORITHM_VERSION
 
 
 @sensitive_variables()
@@ -183,7 +218,14 @@ def resolve_soil_info(soil_match: dict):
 def resolve_soil_match_info(score: Optional[float], rank: Optional[str]):
     if score is None or rank is None:
         return None
-    return SoilMatchInfo(score=score, rank=int(rank) - 1)
+    try:
+        rank_index = int(rank) - 1
+    except (ValueError, TypeError):
+        # The algorithm may score a component but not assign it a numeric rank,
+        # emitting sentinel strings like "Not ranked" or "Not Displayed" instead.
+        # Treat those as "no match info" rather than crashing on int().
+        return None
+    return SoilMatchInfo(score=score, rank=rank_index)
 
 
 def resolve_list_output_failure(
@@ -377,7 +419,7 @@ def parse_surface_cracks(surface_cracks: SoilData.SurfaceCracks):
 def parse_rank_soils_input_data(
     data: Optional[SoilIdInputData], data_region: SoilIdCache.DataRegion
 ):
-    # TODO: pass in values for elevation and bedrock
+    # TODO: pass in a value for bedrock
     inputs = {
         "topDepth": [],
         "bottomDepth": [],
@@ -399,6 +441,9 @@ def parse_rank_soils_input_data(
 
     if data_region == SoilIdCache.DataRegion.US:
         inputs["pSlope"] = data.slope
+        # Client-supplied elevation (if any). When None, _compute_soil_id_result
+        # fills it from a server-side lookup.
+        inputs["pElev"] = data.elevation
 
     depths = data.depth_dependent_data
 
@@ -571,12 +616,19 @@ def _compute_soil_id_result(
 
         data_region, list_output = list_result
 
+        rank_inputs = parse_rank_soils_input_data(data, data_region)
+
         if data_region == SoilIdCache.DataRegion.US:
+            # Elevation feeds the US Site score. Prefer the client-supplied
+            # value; otherwise fall back to a server-side lookup (reported to
+            # Sentry on failure). None -> the ranking runs without elevation.
+            if rank_inputs.get("pElev") is None:
+                rank_inputs["pElev"] = mapbox_elevation(latitude, longitude)
             rank_output = us_soil.rank_soils(
                 lat=latitude,
                 lon=longitude,
                 list_output_data=list_output,
-                **parse_rank_soils_input_data(data, data_region),
+                **rank_inputs,
             )
         elif data_region == SoilIdCache.DataRegion.GLOBAL:
             rank_output = global_soil.rank_soils_global(
@@ -584,7 +636,7 @@ def _compute_soil_id_result(
                 lon=longitude,
                 list_output_data=list_output,
                 connection=soil_id_database_connection(),
-                **parse_rank_soils_input_data(data, data_region),
+                **rank_inputs,
             )
         elif data_region is None:
             return SoilIdFailure(reason=SoilIdFailureReason.DATA_UNAVAILABLE)
@@ -599,3 +651,54 @@ def _compute_soil_id_result(
     except Exception:
         logger.error(traceback.format_exc())
         return SoilIdFailure(reason=SoilIdFailureReason.ALGORITHM_FAILURE)
+
+
+def resolve_soil_id_explanation(
+    _parent, _info, latitude: float, longitude: float, data: Optional[SoilIdInputData] = None
+):
+    """Full scoring trace (JSON) for the ranking at this location.
+
+    Mirrors resolve_soil_id_result but asks the algorithm to record how every
+    candidate's location/horizon/site/color score was computed (by passing an
+    explain Recorder), and returns that trace (rank_output["explanation"]) rather
+    than the matches. Feeds the offline "explain" HTML report.
+
+    Returns None (rather than raising) when the trace can't be produced — an
+    algorithm failure, an unavailable location, or a pinned soil-id build that
+    predates the explain layer — so the field is simply null in those cases.
+    """
+    if _Recorder is None:
+        logger.warning("soil_id_explanation: soil-id build has no explain support")
+        return None
+    try:
+        list_result = get_list_soils_output(latitude=latitude, longitude=longitude)
+        if isinstance(list_result, str):
+            return None
+
+        data_region, list_output = list_result
+        recorder = _Recorder()
+
+        if data_region == SoilIdCache.DataRegion.US:
+            rank_output = us_soil.rank_soils(
+                lat=latitude,
+                lon=longitude,
+                list_output_data=list_output,
+                explain=recorder,
+                **parse_rank_soils_input_data(data, data_region),
+            )
+        elif data_region == SoilIdCache.DataRegion.GLOBAL:
+            rank_output = global_soil.rank_soils_global(
+                lat=latitude,
+                lon=longitude,
+                list_output_data=list_output,
+                connection=soil_id_database_connection(),
+                explain=recorder,
+                **parse_rank_soils_input_data(data, data_region),
+            )
+        else:
+            return None
+
+        return rank_output.get("explanation")
+    except Exception:
+        logger.error(traceback.format_exc())
+        return None

@@ -14,20 +14,17 @@
 # along with this program. If not, see https://www.gnu.org/licenses/.
 
 from django.conf import settings
-from storages.backends.s3boto3 import S3Boto3Storage
 
+from apps.storage.s3 import TerrasoFileStorage
 from apps.storage.services import UploadService
 
 
-class StoryMapMediaStorage(S3Boto3Storage):
+class StoryMapMediaStorage(TerrasoFileStorage):
     bucket_name = settings.STORY_MAP_MEDIA_S3_BUCKET
 
 
 class StoryMapMediaUploadService(UploadService):
-    # STORY_MAP_MEDIA_CUSTOM_DOMAIN is unset (None) in production, so this is the
-    # same signed-URL-against-the-real-endpoint behavior as before; see that
-    # setting's own comment for why local/self-hosted deployments need it.
-    storage = StoryMapMediaStorage(custom_domain=settings.STORY_MAP_MEDIA_CUSTOM_DOMAIN)
+    storage = StoryMapMediaStorage()
     base_url = settings.STORY_MAP_MEDIA_BASE_URL
 
     def get_path_on_storage(self, user_id, file_name):

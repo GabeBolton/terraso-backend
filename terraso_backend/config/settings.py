@@ -286,7 +286,7 @@ structlog.configure(
     cache_logger_on_first_use=True,
 )
 
-# See .env.sample for description of the log levels
+# See env.sample for description of the log levels
 GRAPHQL_LOG_LEVEL = config("GRAPHQL_LOG_LEVEL", default="names")
 
 GRAPHENE = {
@@ -345,10 +345,28 @@ POSTHOG_API_KEY = config("POSTHOG_API_KEY", default="")
 POSTHOG_HOST = config("POSTHOG_HOST", default="https://us.i.posthog.com")
 POSTHOG_ENABLED = config("POSTHOG_ENABLED", default=False, cast=config.boolean)
 
+# Mapbox token for the server-side Terrain-RGB point-elevation lookup used by the
+# soil-ID ranking fallback (apps/soil_id/elevation.py). This is unrelated to the
+# Mapbox visualization tilesets removed in #2069 — it's the Terrain-RGB DEM, kept
+# as a distinct dependency. Empty by default -> the fallback is skipped, so
+# dev/test/CI without a token degrade gracefully.
+MAPBOX_ACCESS_TOKEN = config("MAPBOX_ACCESS_TOKEN", default="")
+
 PROFILE_IMAGES_S3_BUCKET = config("PROFILE_IMAGES_S3_BUCKET", default="")
-PROFILE_IMAGES_BASE_URL = (
-    f"https://{config('PROFILE_IMAGES_BASE_URL', default=PROFILE_IMAGES_S3_BUCKET)}"
-)
+# Profile images are the one media type served to clients as a permanent,
+# UNSIGNED public URL (GraphQL returns the stored string verbatim), so the
+# host must be publicly reachable:
+#   • prod/staging -> PROFILE_IMAGES_BASE_URL is the CDN host (images.terraso.org)
+#   • local silo   -> no CDN; serve straight from the path-style S3 endpoint
+#                     (<endpoint>/<bucket>). The silo bucket must allow anonymous
+#                     download for this to load (see docker-compose.s3.yml).
+_profile_images_base_url = config("PROFILE_IMAGES_BASE_URL", default="")
+if _profile_images_base_url:
+    PROFILE_IMAGES_BASE_URL = f"https://{_profile_images_base_url}"
+elif config("AWS_S3_ENDPOINT_URL", default=None):
+    PROFILE_IMAGES_BASE_URL = f"{config('AWS_S3_ENDPOINT_URL')}/{PROFILE_IMAGES_S3_BUCKET}"
+else:
+    PROFILE_IMAGES_BASE_URL = f"https://{PROFILE_IMAGES_S3_BUCKET}"
 
 DATA_ENTRY_FILE_S3_BUCKET = config("DATA_ENTRY_FILE_S3_BUCKET", default="")
 DATA_ENTRY_FILE_BASE_URL = (
@@ -411,15 +429,11 @@ AWS_ACCESS_KEY_ID = config("AWS_ACCESS_KEY_ID", default="")
 AWS_SECRET_ACCESS_KEY = config("AWS_SECRET_ACCESS_KEY", default="")
 AWS_S3_REGION_NAME = config("AWS_S3_REGION_NAME", default="us-east-2")
 
-# Overrides the S3 client's endpoint. Unset in production, where boto3's default AWS
-# endpoint resolution is exactly right -- this exists so local/self-hosted
-# development can point the same storage code (StoryMapMediaStorage,
-# ProfileImageStorage, etc.) at an S3-compatible service such as MinIO instead of
-# real S3. Empty-string-means-unset, same pattern as AWS_S3_ADDRESSING_STYLE just
-# below: django-storages distinguishes an *absent* setting from an empty one, so
-# this must not be assigned at all rather than assigned "".
-if config("AWS_S3_ENDPOINT_URL", default="") != "":
-    AWS_S3_ENDPOINT_URL = config("AWS_S3_ENDPOINT_URL")
+# Local S3 (MinIO/silo) support. Empty/None in production so boto3 targets real
+# AWS S3; a developer sets this in their local .env (e.g. http://<LAN-IP>:9000)
+# to point all S3 storage at a local, S3-compatible server. django-storages
+# passes this straight to boto3 as endpoint_url. See docs/local_s3_plan.md.
+AWS_S3_ENDPOINT_URL = config("AWS_S3_ENDPOINT_URL", default=None)
 
 # Set to "virtual" to force boto3 to use a consistent host for
 # both signature computation and URL generation. Without this, the endpoint
@@ -435,13 +449,6 @@ if config("AWS_S3_ENDPOINT_URL", default="") != "":
 # possible configuration scenarios.
 if config("AWS_S3_ADDRESSING_STYLE", default="") != "":
     AWS_S3_ADDRESSING_STYLE = config("AWS_S3_ADDRESSING_STYLE")
-
-# Protocol used when building a public (custom_domain) media URL -- see
-# STORY_MAP_MEDIA_CUSTOM_DOMAIN below. django-storages defaults this to "https:",
-# which is right for a real deployment but wrong for a local MinIO instance with no
-# TLS. Same empty-string-means-unset pattern as the two settings above.
-if config("AWS_S3_URL_PROTOCOL", default="") != "":
-    AWS_S3_URL_PROTOCOL = config("AWS_S3_URL_PROTOCOL")
 
 if DEBUG:
     EMAIL_BACKEND = "naomi.mail.backends.naomi.NaomiBackend"
@@ -464,19 +471,6 @@ STORY_MAP_MEDIA_S3_BUCKET = config("STORY_MAP_MEDIA_S3_BUCKET", default="")
 STORY_MAP_MEDIA_BASE_URL = (
     f"https://{config('STORY_MAP_MEDIA_BASE_URL', default=STORY_MAP_MEDIA_S3_BUCKET)}"
 )
-
-# Unset in production: StoryMapMediaStorage's default (apps/story_map/services.py)
-# always signs media URLs against the real S3 endpoint, which is also what the
-# browser needs to reach and so is correct there. A local/self-hosted deployment
-# behind Docker has no single hostname that's both container-reachable (for the
-# backend's own upload/exists/delete calls, via AWS_S3_ENDPOINT_URL above) and
-# browser-reachable (for the signed links it hands back) -- MinIO's compose network
-# alias isn't resolvable outside the Docker network. Setting this makes
-# StoryMapMediaStorage return plain, *unsigned* links against this host instead
-# (see storages.backends.s3.S3Storage.url's `if self.custom_domain` branch), which
-# only works because the local bucket is deliberately public-read
-# (tools/terraso-server/docker-compose.yaml's create-buckets step).
-STORY_MAP_MEDIA_CUSTOM_DOMAIN = config("STORY_MAP_MEDIA_CUSTOM_DOMAIN", default="") or None
 
 PUBLIC_BASE_PATHS = [
     "/admin/",  # Authentication handled by Django
@@ -517,10 +511,6 @@ JWT_EXCHANGE_PROVIDERS: dict[str, JWTProvider] = {
 }
 
 
-MAPBOX_API_URL = config("MAPBOX_API_URL", default="https://api.mapbox.com")
-MAPBOX_USERNAME = config("MAPBOX_USERNAME", default="")
-MAPBOX_ACCESS_TOKEN = config("MAPBOX_ACCESS_TOKEN", default="")
-
 # Never initialize Sentry under pytest: test runs (local or CI) would otherwise
 # report expected validation/permission errors and any test crashes to Sentry,
 # drowning real production signal. Test failures are surfaced by the test runner.
@@ -537,6 +527,10 @@ if config("SENTRY_DSN", default="") and not _RUNNING_TESTS:
         # of sampled transactions.
         # We recommend adjusting this value in production.
         profiles_sample_rate=1.0,
+        # Sentry >= 2.61 no longer truncates long string values by default.
+        # Keep the old 100k cap so large GeoJSON values in exception locals
+        # cannot push events past Sentry's 1 MiB limit and get dropped.
+        max_value_length=100_000,
     )
 else:
     # structlog is already set up at this point, so we can log nicely.

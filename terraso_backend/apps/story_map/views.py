@@ -17,7 +17,6 @@ import json
 import secrets
 import uuid
 from dataclasses import asdict
-from datetime import datetime
 
 import rules
 import structlog
@@ -30,6 +29,8 @@ from django.views.generic.edit import FormView
 
 from apps.auth.mixins import AuthenticationRequiredMixin
 from apps.core.exceptions import ErrorContext, ErrorMessage
+from apps.shared_data.models.visualization_config import VisualizationConfig
+from apps.shared_data.services import geojson_upload_service
 from apps.storage.file_utils import is_file_upload_oversized
 
 from .forms import StoryMapForm
@@ -37,6 +38,67 @@ from .models import StoryMap
 from .services import story_map_media_upload_service
 
 logger = structlog.get_logger(__name__)
+
+
+def _chapter_media_items(chapter):
+    if not isinstance(chapter, dict):
+        raise ValidationError("Invalid Media Type")
+
+    if "mediaItems" in chapter:
+        items = chapter["mediaItems"]
+        if not isinstance(items, list):
+            raise ValidationError("Invalid Media Type")
+    else:
+        media = chapter.get("media")
+        items = [] if media is None else [media]
+
+    if any(
+        not isinstance(item, dict)
+        or not isinstance(item.get("type"), str)
+        or not item["type"].startswith(("image", "audio", "video", "embedded"))
+        for item in items
+    ):
+        raise ValidationError("Invalid Media Type")
+
+    return items
+
+
+def refresh_story_map_config_urls(config):
+    if "chapters" in config:
+        for chapter in config["chapters"]:
+            for media in _chapter_media_items(chapter):
+                if "url" in media and media["type"].startswith(("image", "audio", "video")):
+                    media["signedUrl"] = story_map_media_upload_service.get_signed_url(media["url"])
+
+    if "featuredImage" in config:
+        featured_image = config["featuredImage"]
+        if featured_image and "url" in featured_image:
+            signed_url = story_map_media_upload_service.get_signed_url(featured_image["url"])
+            config["featuredImage"]["signedUrl"] = signed_url
+
+    if "dataLayers" in config:
+        data_layers = config["dataLayers"]
+        layer_ids = [
+            layer.get("id")
+            for layer in data_layers.values()
+            if isinstance(layer, dict) and layer.get("id")
+        ]
+        if layer_ids:
+            vcs = {
+                str(vc.id): vc
+                for vc in VisualizationConfig.objects.filter(id__in=layer_ids).only(
+                    "id", "geojson_s3_key"
+                )
+            }
+            for layer in data_layers.values():
+                if isinstance(layer, dict) and layer.get("id"):
+                    vc = vcs.get(str(layer["id"]))
+                    if vc and vc.geojson_s3_key:
+                        layer["geojsonSignedUrl"] = geojson_upload_service.get_signed_url(
+                            vc.geojson_s3_key
+                        )
+
+    return config
 
 
 class StoryMapAddView(AuthenticationRequiredMixin, FormView):
@@ -49,11 +111,7 @@ class StoryMapAddView(AuthenticationRequiredMixin, FormView):
 
         form_data["created_by"] = request.user
         form_data["is_published"] = publish
-        form_data["published_at"] = (
-            timezone.make_aware(datetime.now(), timezone.get_current_timezone())
-            if form_data["is_published"]
-            else None
-        )
+        form_data["published_at"] = timezone.now() if form_data["is_published"] else None
 
         entry_form = StoryMapForm(data=form_data)
         if not entry_form.is_valid():
@@ -91,6 +149,8 @@ class StoryMapAddView(AuthenticationRequiredMixin, FormView):
         except IntegrityError as exc:
             return handle_integrity_error(exc)
 
+        refresh_story_map_config_urls(story_map.configuration)
+
         return JsonResponse(story_map.to_dict(), status=201)
 
 
@@ -99,7 +159,8 @@ class StoryMapUpdateView(AuthenticationRequiredMixin, FormView):
         user = request.user
         form_data = request.POST.copy()
 
-        publish = form_data["publish"] == "true"
+        publish = form_data.get("publish") == "true"
+        unpublish = form_data.get("unpublish") == "true"
 
         story_map = StoryMap.objects.get(id=form_data["id"])
 
@@ -113,12 +174,23 @@ class StoryMapUpdateView(AuthenticationRequiredMixin, FormView):
             )
             return JsonResponse({"errors": [{"message": [asdict(error_message)]}]}, status=400)
 
+        if publish and unpublish:
+            error_message = ErrorMessage(
+                code="Cannot publish and unpublish simultaneously",
+                context=ErrorContext(model="StoryMap", field=NON_FIELD_ERRORS),
+            )
+            return JsonResponse({"errors": [{"message": [asdict(error_message)]}]}, status=400)
+
+        if unpublish:
+            story_map.is_published = False
+            story_map.published_at = None
+            story_map.save(update_fields=["is_published", "published_at", "updated_at"])
+            return JsonResponse(story_map.to_dict(), status=201)
+
         story_map.title = form_data["title"]
 
         if publish:
-            story_map.published_at = timezone.make_aware(
-                datetime.now(), timezone.get_current_timezone()
-            )
+            story_map.published_at = timezone.now()
             story_map.is_published = True
 
         new_config = json.loads(form_data["configuration"])
@@ -150,21 +222,15 @@ class StoryMapUpdateView(AuthenticationRequiredMixin, FormView):
             )
 
         try:
-            story_map.save()
+            # Draft saves must not restore publication state read before an unpublish.
+            update_fields = ["title", "slug", "configuration", "updated_at"]
+            if publish:
+                update_fields.extend(["is_published", "published_at", "published_configuration"])
+            story_map.save(update_fields=update_fields)
         except IntegrityError as exc:
             return handle_integrity_error(exc)
 
-        for chapter in story_map.configuration["chapters"]:
-            media = chapter.get("media")
-            if media and "url" in media and media["type"].startswith(("image", "audio", "video")):
-                signed_url = story_map_media_upload_service.get_signed_url(media["url"])
-                chapter["media"]["signedUrl"] = signed_url
-
-        if story_map.configuration.get("featuredImage"):
-            featured_image = story_map.configuration["featuredImage"]
-            if "url" in featured_image:
-                signed_url = story_map_media_upload_service.get_signed_url(featured_image["url"])
-                story_map.configuration["featuredImage"]["signedUrl"] = signed_url
+        refresh_story_map_config_urls(story_map.configuration)
 
         return JsonResponse(story_map.to_dict(), status=201)
 
@@ -186,9 +252,10 @@ def _upload_file(request, content_id):
 
 def _extract_media_urls(config):
     chapter_urls = [
-        chapter["media"]["url"]
+        media["url"]
         for chapter in config.get("chapters", [])
-        if chapter.get("media") and "url" in chapter["media"]
+        for media in _chapter_media_items(chapter)
+        if "url" in media and media["type"].startswith(("image", "audio", "video"))
     ]
 
     featured_url = (
@@ -202,11 +269,12 @@ def _extract_media_urls(config):
 
 def _upload_chapter_media(config, request):
     for chapter in config.get("chapters", []):
-        media = chapter.get("media")
-        if media and "contentId" in media:
-            url = _upload_file(request, media["contentId"])
-            if url:
-                chapter["media"] = {"url": url, "type": media["type"]}
+        for media in _chapter_media_items(chapter):
+            if "contentId" in media and not media["type"].startswith("embedded"):
+                url = _upload_file(request, media["contentId"])
+                if url:
+                    media["url"] = url
+                    del media["contentId"]
 
 
 def _upload_featured_image(config, request):
@@ -267,11 +335,14 @@ def handle_config_media(new_config, story_map, request):
 
 def is_valid_media_type(config):
     if "chapters" in config:
-        return all(
-            chapter.get("media") is None
-            or chapter["media"]["type"].startswith(("image", "audio", "video", "embedded"))
-            for chapter in config["chapters"]
-        )
+        if not isinstance(config["chapters"], list):
+            return False
+        try:
+            for chapter in config["chapters"]:
+                _chapter_media_items(chapter)
+        except ValidationError:
+            return False
+        return True
 
 
 def handle_integrity_error(exc):
