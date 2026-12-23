@@ -317,7 +317,11 @@ def _check_member_name(name):
         )
 
 
-def _read_archive(content, limits):
+def _is_document(path):
+    return path in (MANIFEST_FILE, STORY_MAP_FILE) or path.endswith(f"/{LAYER_FILE}")
+
+
+def _open_archive(content, limits):
     if len(content) > limits.max_package_bytes:
         raise PackageError(
             "package_too_large",
@@ -328,49 +332,37 @@ def _read_archive(content, limits):
         archive = zipfile.ZipFile(io.BytesIO(content))
     except zipfile.BadZipFile as exc:
         raise PackageError("not_a_zip", "The uploaded file is not a zip package.") from exc
-    with archive:
-        infos = [info for info in archive.infolist() if not info.is_dir()]
-        if len(infos) > limits.max_entries:
-            raise PackageError(
-                "too_many_files", "The package holds too many files.", limit=limits.max_entries
-            )
-        names = [info.filename for info in infos]
-        if len(set(names)) != len(names):
-            raise PackageError("duplicate_path", "The package lists the same path twice.")
-        total = 0
-        files = {}
-        for info in infos:
-            _check_member_name(info.filename)
-            is_document = info.filename in (
-                MANIFEST_FILE,
-                STORY_MAP_FILE,
-            ) or info.filename.endswith(f"/{LAYER_FILE}")
-            cap = limits.max_json_bytes if is_document else limits.max_file_bytes
-            if info.file_size > cap:
-                raise PackageError(
-                    "file_too_large",
-                    "A file in the package is larger than this server accepts.",
-                    path=info.filename,
-                    limit=cap,
-                )
-            total += info.file_size
-            if total > limits.max_unpacked_bytes:
-                raise PackageError(
-                    "package_too_large",
-                    "The package is larger than this server accepts once unpacked.",
-                    limit=limits.max_unpacked_bytes,
-                )
-            with archive.open(info) as member:
-                data = member.read(cap + 1)
-            if len(data) > cap:
-                raise PackageError(
-                    "file_too_large",
-                    "A file in the package is larger than this server accepts.",
-                    path=info.filename,
-                    limit=cap,
-                )
-            files[info.filename] = data
-        return files
+    infos = [info for info in archive.infolist() if not info.is_dir()]
+    if len(infos) > limits.max_entries:
+        raise PackageError(
+            "too_many_files", "The package holds too many files.", limit=limits.max_entries
+        )
+    names = [info.filename for info in infos]
+    if len(set(names)) != len(names):
+        raise PackageError("duplicate_path", "The package lists the same path twice.")
+    for name in names:
+        _check_member_name(name)
+    if sum(info.file_size for info in infos) > limits.max_unpacked_bytes:
+        raise PackageError(
+            "package_too_large",
+            "The package is larger than this server accepts once unpacked.",
+            limit=limits.max_unpacked_bytes,
+        )
+    return archive, {info.filename: info for info in infos}
+
+
+def _read_member(archive, info, limits):
+    cap = limits.max_json_bytes if _is_document(info.filename) else limits.max_file_bytes
+    with archive.open(info) as member:
+        data = member.read(cap + 1)
+    if len(data) > cap:
+        raise PackageError(
+            "file_too_large",
+            "A file in the package is larger than this server accepts.",
+            path=info.filename,
+            limit=cap,
+        )
+    return data
 
 
 def _load_json(files, path, code):
@@ -422,31 +414,36 @@ def _validate_config(config):
 
 def parse_package(content, limits=None):
     limits = limits or PackageLimits.from_settings()
-    files = _read_archive(content, limits)
-    manifest = _load_json(files, MANIFEST_FILE, "missing_manifest")
-    if manifest.get("format") != PACKAGE_FORMAT:
-        raise PackageError("wrong_format", "This is not a Terraso story map package.")
-    manifest = _upgrade_manifest(manifest)
-
-    listed = manifest.get("files")
-    if not isinstance(listed, dict):
-        raise PackageError("invalid_manifest", "The manifest does not list the package's files.")
-    for path, expected in listed.items():
-        if path not in files:
-            raise PackageError(
-                "missing_file", "A file listed in the manifest is missing.", path=path
-            )
-        if not isinstance(expected, dict) or expected.get("sha256") != _sha256(files[path]):
-            raise PackageError(
-                "checksum_mismatch", "A file does not match its checksum.", path=path
-            )
-    unlisted = set(files) - set(listed) - {MANIFEST_FILE}
-    if unlisted:
-        raise PackageError(
-            "unlisted_file",
-            "The package holds a file the manifest does not list.",
-            path=min(unlisted),
+    archive, infos = _open_archive(content, limits)
+    with archive:
+        if MANIFEST_FILE not in infos:
+            raise PackageError("missing_manifest", f"The package has no {MANIFEST_FILE}.")
+        manifest = _load_json(
+            {MANIFEST_FILE: _read_member(archive, infos[MANIFEST_FILE], limits)},
+            MANIFEST_FILE,
+            "missing_manifest",
         )
+        if manifest.get("format") != PACKAGE_FORMAT:
+            raise PackageError("wrong_format", "This is not a Terraso story map package.")
+        manifest = _upgrade_manifest(manifest)
+
+        listed = manifest.get("files")
+        if not isinstance(listed, dict):
+            raise PackageError(
+                "invalid_manifest", "The manifest does not list the package's files."
+            )
+        files = {}
+        for path, expected in listed.items():
+            if path not in infos:
+                raise PackageError(
+                    "missing_file", "A file listed in the manifest is missing.", path=path
+                )
+            data = _read_member(archive, infos[path], limits)
+            if not isinstance(expected, dict) or expected.get("sha256") != _sha256(data):
+                raise PackageError(
+                    "checksum_mismatch", "A file does not match its checksum.", path=path
+                )
+            files[path] = data
 
     story_map_info = manifest.get("storyMap") or {}
     config = _load_json(

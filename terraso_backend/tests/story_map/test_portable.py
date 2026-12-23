@@ -521,18 +521,31 @@ def test_import_rejects_invalid_packages(logged_client, content, code):
     assert StoryMap.objects.count() == before
 
 
-def test_import_rejects_unlisted_files(logged_client):
+def test_import_ignores_files_the_manifest_does_not_list(logged_client):
     buffer = io.BytesIO()
     base = make_package(minimal_files())
     with zipfile.ZipFile(io.BytesIO(base)) as source_zip, zipfile.ZipFile(buffer, "w") as archive:
         for name in source_zip.namelist():
             archive.writestr(name, source_zip.read(name))
-        archive.writestr("extra.txt", b"surprise")
+        archive.writestr("sources.json", b"not even json")
+        archive.writestr("outputs/run.json", b"{}")
+    before = storage_paths()
+
+    response = import_zip(logged_client, buffer.getvalue())
+
+    assert response.status_code == 201
+    assert storage_paths() == before
+
+
+def test_import_rejects_a_package_without_a_manifest(logged_client):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("story-map.json", b"{}")
 
     response = import_zip(logged_client, buffer.getvalue())
 
     assert response.status_code == 400
-    assert response.json()["errors"][0]["message"][0]["code"] == "unlisted_file"
+    assert response.json()["errors"][0]["message"][0]["code"] == "missing_manifest"
 
 
 def test_import_enforces_size_limits(logged_client, settings):
