@@ -21,10 +21,12 @@ from dataclasses import asdict
 import rules
 import structlog
 from config.settings import MEDIA_UPLOAD_MAX_FILE_SIZE
+from django.conf import settings
 from django.core.exceptions import NON_FIELD_ERRORS, ValidationError
 from django.db import IntegrityError
-from django.http import JsonResponse
+from django.http import HttpResponse, JsonResponse
 from django.utils import timezone
+from django.views import View
 from django.views.generic.edit import FormView
 
 from apps.auth.mixins import AuthenticationRequiredMixin
@@ -35,6 +37,7 @@ from apps.storage.file_utils import is_file_upload_oversized
 
 from .forms import StoryMapForm
 from .models import StoryMap
+from .portable import PackageError, build_package, import_package
 from .services import story_map_media_upload_service
 
 logger = structlog.get_logger(__name__)
@@ -227,6 +230,66 @@ class StoryMapUpdateView(AuthenticationRequiredMixin, FormView):
             if publish:
                 update_fields.extend(["is_published", "published_at", "published_configuration"])
             story_map.save(update_fields=update_fields)
+        except IntegrityError as exc:
+            return handle_integrity_error(exc)
+
+        refresh_story_map_config_urls(story_map.configuration)
+
+        return JsonResponse(story_map.to_dict(), status=201)
+
+
+def _package_error_response(error, status=400):
+    message = ErrorMessage(
+        code=error.code,
+        context=ErrorContext(model="StoryMap", field="file", extra=error.message),
+    )
+    return JsonResponse({"errors": [{"message": [asdict(message)]}]}, status=status)
+
+
+class StoryMapExportView(AuthenticationRequiredMixin, View):
+    def get(self, request, story_map_id, **kwargs):
+        story_map = StoryMap.objects.filter(id=story_map_id).first()
+        if story_map is None or not rules.test_rule(
+            "allowed_to_change_story_map", request.user, story_map
+        ):
+            logger.info(
+                "Attempt to export a StoryMap, but it is missing or the user lacks permission",
+                extra={"user_id": request.user.pk, "story_map_id": str(story_map_id)},
+            )
+            return JsonResponse({"error": "Not found"}, status=404)
+
+        try:
+            content = build_package(story_map, server=request.get_host())
+        except PackageError as error:
+            return _package_error_response(error, status=409)
+
+        response = HttpResponse(content, content_type="application/zip")
+        file_name = f"{story_map.slug or story_map.story_map_id}.terraso-story-map.zip"
+        response["Content-Disposition"] = f'attachment; filename="{file_name}"'
+        return response
+
+
+class StoryMapImportView(AuthenticationRequiredMixin, View):
+    def post(self, request, **kwargs):
+        uploads = request.FILES.getlist("file")
+        if len(uploads) != 1:
+            error = PackageError("file_required", "Upload exactly one story map package.")
+            return _package_error_response(error)
+
+        upload = uploads[0]
+        if upload.size > settings.STORY_MAP_PACKAGE_MAX_BYTES:
+            error = PackageError("package_too_large", "The package is larger than this server accepts.")
+            return _package_error_response(error, status=413)
+
+        try:
+            story_map = import_package(
+                upload.read(),
+                request.user,
+                title=request.POST.get("title") or None,
+                publish=request.POST.get("publish") == "true",
+            )
+        except PackageError as error:
+            return _package_error_response(error)
         except IntegrityError as exc:
             return handle_integrity_error(exc)
 

@@ -16,11 +16,13 @@
 from django.urls import path
 from django.views.decorators.csrf import csrf_exempt
 
-from .views import StoryMapAddView, StoryMapUpdateView
+from .views import StoryMapAddView, StoryMapExportView, StoryMapImportView, StoryMapUpdateView
 
 app_name = "apps.shared_data"
 
 urlpatterns = [
     path("update/", csrf_exempt(StoryMapUpdateView.as_view()), name="update"),
     path("add/", csrf_exempt(StoryMapAddView.as_view()), name="add"),
+    path("export/<uuid:story_map_id>/", StoryMapExportView.as_view(), name="export"),
+    path("import/", csrf_exempt(StoryMapImportView.as_view()), name="import"),
 ]
