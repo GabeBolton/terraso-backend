@@ -278,7 +278,9 @@ class StoryMapImportView(AuthenticationRequiredMixin, View):
 
         upload = uploads[0]
         if upload.size > settings.STORY_MAP_PACKAGE_MAX_BYTES:
-            error = PackageError("package_too_large", "The package is larger than this server accepts.")
+            error = PackageError(
+                "package_too_large", "The package is larger than this server accepts."
+            )
             return _package_error_response(error, status=413)
 
         try:

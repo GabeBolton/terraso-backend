@@ -312,7 +312,9 @@ def _check_member_name(name):
         or "\x00" in name
         or re.match(r"^[A-Za-z]:", name)
     ):
-        raise PackageError("unsafe_path", "The package holds a file with an unsafe path.", path=name)
+        raise PackageError(
+            "unsafe_path", "The package holds a file with an unsafe path.", path=name
+        )
 
 
 def _read_archive(content, limits):
@@ -339,9 +341,10 @@ def _read_archive(content, limits):
         files = {}
         for info in infos:
             _check_member_name(info.filename)
-            is_document = info.filename in (MANIFEST_FILE, STORY_MAP_FILE) or info.filename.endswith(
-                f"/{LAYER_FILE}"
-            )
+            is_document = info.filename in (
+                MANIFEST_FILE,
+                STORY_MAP_FILE,
+            ) or info.filename.endswith(f"/{LAYER_FILE}")
             cap = limits.max_json_bytes if is_document else limits.max_file_bytes
             if info.file_size > cap:
                 raise PackageError(
@@ -430,17 +433,25 @@ def parse_package(content, limits=None):
         raise PackageError("invalid_manifest", "The manifest does not list the package's files.")
     for path, expected in listed.items():
         if path not in files:
-            raise PackageError("missing_file", "A file listed in the manifest is missing.", path=path)
+            raise PackageError(
+                "missing_file", "A file listed in the manifest is missing.", path=path
+            )
         if not isinstance(expected, dict) or expected.get("sha256") != _sha256(files[path]):
-            raise PackageError("checksum_mismatch", "A file does not match its checksum.", path=path)
+            raise PackageError(
+                "checksum_mismatch", "A file does not match its checksum.", path=path
+            )
     unlisted = set(files) - set(listed) - {MANIFEST_FILE}
     if unlisted:
         raise PackageError(
-            "unlisted_file", "The package holds a file the manifest does not list.", path=min(unlisted)
+            "unlisted_file",
+            "The package holds a file the manifest does not list.",
+            path=min(unlisted),
         )
 
     story_map_info = manifest.get("storyMap") or {}
-    config = _load_json(files, story_map_info.get("configuration", STORY_MAP_FILE), "missing_story_map")
+    config = _load_json(
+        files, story_map_info.get("configuration", STORY_MAP_FILE), "missing_story_map"
+    )
     _validate_config(config)
 
     layer_folders = manifest.get("layers") or {}
@@ -454,7 +465,9 @@ def parse_package(content, limits=None):
     layers = []
     for key, folder in layer_folders.items():
         if key not in config_layers:
-            raise PackageError("invalid_story_map", "A layer is not part of the story map.", layer=key)
+            raise PackageError(
+                "invalid_story_map", "A layer is not part of the story map.", layer=key
+            )
         document = _load_json(files, f"{folder}/{LAYER_FILE}", "missing_layer")
         data = document.get("data") or {}
         data_path = data.get("path")
@@ -464,12 +477,16 @@ def parse_package(content, limits=None):
     missing = set(config_layers) - set(layer_folders)
     if missing:
         raise PackageError(
-            "missing_layer", "A layer of the story map has no data in the package.", layer=min(missing)
+            "missing_layer",
+            "A layer of the story map has no data in the package.",
+            layer=min(missing),
         )
     unknown = referenced_layer_ids(config) - set(config_layers)
     if unknown:
         raise PackageError(
-            "invalid_story_map", "A chapter uses a layer the story map does not define.", layer=min(unknown)
+            "invalid_story_map",
+            "A chapter uses a layer the story map does not define.",
+            layer=min(unknown),
         )
 
     for item in _media_items(config):
@@ -543,7 +560,9 @@ def import_package(content, user, title=None, publish=False, limits=None):
             id_map = {}
             new_layers = {}
             for layer in parsed.layers:
-                entry, vc = _create_layer(parsed, layer, story_map, user, stored_geojson, stored_entries)
+                entry, vc = _create_layer(
+                    parsed, layer, story_map, user, stored_geojson, stored_entries
+                )
                 id_map[layer["key"]] = str(vc.id)
                 template = config["dataLayers"][layer["key"]]
                 new_layers[str(vc.id)] = {
@@ -574,7 +593,9 @@ def _create_layer(parsed, layer, story_map, user, stored_geojson, stored_entries
     data = layer["data"]
     path = data["path"]
     upload = SimpleUploadedFile(
-        pathlib.PurePosixPath(path).name, parsed.files[path], content_type="application/octet-stream"
+        pathlib.PurePosixPath(path).name,
+        parsed.files[path],
+        content_type="application/octet-stream",
     )
     form = DataEntryForm(
         data={

@@ -64,6 +64,7 @@ def memory_storage(monkeypatch):
         geojson_upload_service,
     ):
         monkeypatch.setattr(service, "storage", InMemoryStorage(base_url="http://storage.test/"))
+        monkeypatch.setattr(service, "base_url", "https://storage.test")
 
 
 def store_layer(owner_user, story_map, title, names, configuration):
@@ -138,9 +139,15 @@ def source(users):
         )
         for index in range(4)
     ]
-    story_map_media_upload_service.storage.save(f"{owner.id}/story-map-media/$one", ContentFile(PHOTO))
-    story_map_media_upload_service.storage.save(f"{owner.id}/story-map-media/$two", ContentFile(AUDIO))
-    story_map_media_upload_service.storage.save(f"{owner.id}/story-map-media/$cover", ContentFile(COVER))
+    story_map_media_upload_service.storage.save(
+        f"{owner.id}/story-map-media/$one", ContentFile(PHOTO)
+    )
+    story_map_media_upload_service.storage.save(
+        f"{owner.id}/story-map-media/$two", ContentFile(AUDIO)
+    )
+    story_map_media_upload_service.storage.save(
+        f"{owner.id}/story-map-media/$cover", ContentFile(COVER)
+    )
     chapters = [
         {
             "id": "chapter-1",
@@ -177,8 +184,12 @@ def source(users):
             "alignment": "right",
             "location": {"zoom": 8, "pitch": 0, "bearing": 0, "center": {"lng": -121, "lat": 38}},
             "dataLayerConfigId": str(vcs[2].id),
-            "onChapterEnter": transitions(vcs[2], 1) + transitions(vcs[3], 1) + transitions(vcs[0], 1),
-            "onChapterExit": transitions(vcs[2], 0) + transitions(vcs[3], 0) + transitions(vcs[0], 0),
+            "onChapterEnter": transitions(vcs[2], 1)
+            + transitions(vcs[3], 1)
+            + transitions(vcs[0], 1),
+            "onChapterExit": transitions(vcs[2], 0)
+            + transitions(vcs[3], 0)
+            + transitions(vcs[0], 0),
         },
     ]
     story_map.configuration = {
@@ -390,7 +401,8 @@ def test_round_trip(logged_client, source, users):
     chapter = imported.configuration["chapters"][0]
     assert chapter["dataLayerConfigId"] == id_map[str(vcs[0].id)]
     assert [t["layer"] for t in chapter["onChapterEnter"]][:3] == [
-        f"{id_map[str(vcs[0].id)]}-{kind}" for kind in ("markers", "polygons-fill", "polygons-outline")
+        f"{id_map[str(vcs[0].id)]}-{kind}"
+        for kind in ("markers", "polygons-fill", "polygons-outline")
     ]
     assert len(imported.configuration["chapters"][1]["onChapterEnter"]) == 9
     assert imported.configuration["titleTransition"]["dataLayerConfigId"] == id_map[str(vcs[1].id)]
@@ -458,7 +470,10 @@ def test_import_reads_package_written_by_another_tool(logged_client, users):
         (make_package({"story-map.json": b"{}"}, {"format": "something-else"}), "wrong_format"),
         (make_package(minimal_files(), {"formatVersion": 2}), "unsupported_version"),
         (make_package(minimal_files(), {"formatVersion": "1"}), "invalid_manifest"),
-        (make_package(minimal_files(), {"files": {"story-map.json": {"sha256": "0"}}}), "checksum_mismatch"),
+        (
+            make_package(minimal_files(), {"files": {"story-map.json": {"sha256": "0"}}}),
+            "checksum_mismatch",
+        ),
         (make_package(minimal_files(), {"files": {"gone.json": {"sha256": "0"}}}), "missing_file"),
         (make_package({"story-map.json": b"[]"}), "invalid_json"),
         (make_package({"story-map.json": b"{not json"}), "invalid_json"),
@@ -471,7 +486,9 @@ def test_import_reads_package_written_by_another_tool(logged_client, users):
         ),
         (
             make_package(
-                minimal_files({"chapters": [{"media": {"type": "image/png", "url": "media/x.png"}}]})
+                minimal_files(
+                    {"chapters": [{"media": {"type": "image/png", "url": "media/x.png"}}]}
+                )
             ),
             "missing_file",
         ),
